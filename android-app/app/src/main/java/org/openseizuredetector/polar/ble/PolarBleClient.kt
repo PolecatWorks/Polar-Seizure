@@ -45,6 +45,8 @@ class PolarBleClient(
     private var lastScanAttemptTime: Long = 0
     private var isScanRetryScheduled: Boolean = false
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var scanRetryRunnable: Runnable? = null
+    private var directConnectRunnable: Runnable? = null
 
     // Adaptive Optical HR Duty Cycle & Escalation state
     private var isPpgDutyCycleActive = false
@@ -56,37 +58,34 @@ class PolarBleClient(
     private var dutyCycleStartTime: Long = 0
     private var lastMovementTime: Long = 0
 
-    // Adaptive Disconnected Reconnection Backoff (starts at 5s, doubles up to 60s max)
-    private var isAutoReconnectScanning = false
-    private var currentReconnectIntervalMs = INITIAL_RECONNECT_INTERVAL_MS
-    private val scanTimeoutRunnable = Runnable {
-        if (isAutoReconnectScanning && connectedDeviceId == null) {
-            DiagnosticManager.log(
-                LogLevel.INFO,
-                "Scan window (${DISCONNECTED_SCAN_DURATION_MS / 1000}s) complete without detection. Scheduling next reconnection attempt in ${currentReconnectIntervalMs / 1000}s..."
-            )
+    // Resilient Automatic Reconnection & Stream Health Controller
+    private val reconnectController = BleReconnectController(
+        scheduleTask = { delayMs, action ->
+            val runnable = Runnable { action() }
+            handler.postDelayed(runnable, delayMs)
+            CancellableTask { handler.removeCallbacks(runnable) }
+        },
+        onStartReconnectWindow = { rememberedId, resetStaleGatt ->
+            executeReconnectWindow(rememberedId, resetStaleGatt)
+        },
+        onStopActiveScan = {
             stopScan()
-            isAutoReconnectScanning = false
-            // Exponential backoff capped at MAX_RECONNECT_INTERVAL_MS
-            currentReconnectIntervalMs = (currentReconnectIntervalMs * 2).coerceAtMost(MAX_RECONNECT_INTERVAL_MS)
-            handler.removeCallbacks(disconnectedScanRunnable)
-            handler.postDelayed(disconnectedScanRunnable, currentReconnectIntervalMs)
-        }
-    }
-
-    private val disconnectedScanRunnable = object : Runnable {
-        override fun run() {
-            if (connectedDeviceId == null) {
-                DiagnosticManager.log(
-                    LogLevel.INFO,
-                    "Reconnection check: device is disconnected. Initiating ${DISCONNECTED_SCAN_DURATION_MS / 1000}s scan / auto-connect..."
-                )
-                startDisconnectedScan()
-            } else {
-                stopDisconnectedScan()
+        },
+        onRestartAccStream = { deviceId ->
+            if (connectedDeviceId == deviceId) {
+                startAccStreaming(deviceId)
             }
+        },
+        onForceReconnectStalledDevice = { deviceId ->
+            forceDisconnectStalledDevice(deviceId)
+        },
+        onLog = { level, message ->
+            DiagnosticManager.log(level, message)
+        },
+        getRememberedDeviceId = {
+            getLastConnectedDeviceId()
         }
-    }
+    )
 
     private val ppgDutyCycleRunnable = object : Runnable {
         override fun run() {
@@ -133,10 +132,7 @@ class PolarBleClient(
     companion object {
         private const val MIN_SCAN_INTERVAL_MS = 3000L
         private const val SCAN_RETRY_DELAY_MS = 5000L
-        // Adaptive reconnect retry backoff: starts at 5s, doubles up to 60s max
-        private const val INITIAL_RECONNECT_INTERVAL_MS = 5_000L
-        private const val MAX_RECONNECT_INTERVAL_MS = 60_000L
-        private const val DISCONNECTED_SCAN_DURATION_MS = 20_000L
+        private const val GATT_RESET_SETTLE_DELAY_MS = 500L
         // Chart window: 5 minutes (300 seconds)
         // Record 1 point every 500ms = 600 points for a smooth 5-minute accelerometer & energy timeline
         private const val CHART_SAMPLE_INTERVAL_MS = 500L
@@ -189,6 +185,7 @@ class PolarBleClient(
     )
 
     init {
+        api.setAutomaticReconnection(true)
         setupCallbacks()
     }
 
@@ -199,6 +196,10 @@ class PolarBleClient(
                     if (powered) LogLevel.SUCCESS else LogLevel.WARN,
                     "Bluetooth radio powered state: ${if (powered) "ON" else "OFF"}"
                 )
+                if (!powered && connectedDeviceId != null) {
+                    cleanupDisconnectedState()
+                }
+                reconnectController.onBlePowerStateChanged(powered)
             }
 
             override fun hrNotificationReceived(identifier: String, sample: com.polar.sdk.api.model.PolarHrData.PolarHrSample) {
@@ -218,6 +219,7 @@ class PolarBleClient(
             }
 
             override fun deviceConnecting(polarDeviceInfo: PolarDeviceInfo) {
+                reconnectController.onDeviceConnecting(polarDeviceInfo.deviceId)
                 DiagnosticManager.log(
                     LogLevel.INFO,
                     "Connecting to device: ${polarDeviceInfo.name} (${polarDeviceInfo.deviceId})..."
@@ -234,7 +236,9 @@ class PolarBleClient(
             override fun deviceConnected(polarDeviceInfo: PolarDeviceInfo) {
                 connectedDeviceId = polarDeviceInfo.deviceId
                 saveLastConnectedDeviceId(polarDeviceInfo.deviceId)
-                stopDisconnectedScan()
+                cancelPendingDirectConnect()
+                stopScan()
+                reconnectController.onDeviceConnected(polarDeviceInfo.deviceId)
                 DiagnosticManager.log(
                     LogLevel.SUCCESS,
                     "Device connected: ${polarDeviceInfo.name} (${polarDeviceInfo.deviceId})"
@@ -253,30 +257,8 @@ class PolarBleClient(
                     LogLevel.WARN,
                     "Device disconnected: ${polarDeviceInfo.name} (${polarDeviceInfo.deviceId})"
                 )
-                connectedDeviceId = null
-                isQueryingStreams = false
-                stopAccStreaming()
-                stopHrStreaming()
-                stopPpiStreaming()
-                stopPpgStreaming()
-                stopPpgDutyCycle()
-                incidentRecorder.onIncidentDeescalated()
-                pulseEngine.reset()
-                DiagnosticManager.updateTelemetry {
-                    it.copy(
-                        connectionState = "DISCONNECTED",
-                        connectedDeviceId = null,
-                        connectedDeviceName = null,
-                        batteryLevel = null,
-                        heartRateBpm = null,
-                        isStreamingAcc = false,
-                        isStreamingHr = false,
-                        isPpgDutyCycleActive = false,
-                        isIncidentRecording = false
-                    )
-                }
-                onAlarmStateChanged(SeizureAlarmState.DISCONNECTED)
-                scheduleDisconnectedPeriodicScan(resetBackoff = true)
+                cleanupDisconnectedState()
+                reconnectController.onDeviceDisconnected()
             }
 
             override fun bleSdkFeatureReady(identifier: String, feature: PolarBleApi.PolarBleSdkFeature) {
@@ -333,16 +315,70 @@ class PolarBleClient(
         })
     }
 
-    fun startScan(isRetry: Boolean = false) {
+    private fun cleanupDisconnectedState() {
+        connectedDeviceId = null
+        isQueryingStreams = false
+        cancelPendingDirectConnect()
+        stopAccStreaming()
+        stopHrStreaming()
+        stopPpiStreaming()
+        stopPpgStreaming()
+        stopPpgDutyCycle()
+        incidentRecorder.onIncidentDeescalated()
+        pulseEngine.reset()
+        DiagnosticManager.updateTelemetry {
+            it.copy(
+                connectionState = "DISCONNECTED",
+                connectedDeviceId = null,
+                connectedDeviceName = null,
+                batteryLevel = null,
+                heartRateBpm = null,
+                isStreamingAcc = false,
+                isStreamingHr = false,
+                isPpgDutyCycleActive = false,
+                isIncidentRecording = false
+            )
+        }
+        onAlarmStateChanged(SeizureAlarmState.DISCONNECTED)
+    }
+
+    private fun cancelPendingDirectConnect() {
+        directConnectRunnable?.let { handler.removeCallbacks(it) }
+        directConnectRunnable = null
+    }
+
+    fun startMonitoringLoop() {
+        try {
+            api.foregroundEntered()
+        } catch (_: Exception) {
+            // Non-fatal if SDK is not yet initialized
+        }
+        reconnectController.startMonitoring()
+    }
+
+    fun onAppForegrounded() {
+        try {
+            api.foregroundEntered()
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+        reconnectController.onAppForegrounded()
+    }
+
+    fun startScan(
+        isRetry: Boolean = false,
+        clearDevices: Boolean = !isRetry,
+        bypassThrottle: Boolean = isRetry
+    ) {
         val now = System.currentTimeMillis()
-        if (!isRetry && (now - lastScanAttemptTime) < MIN_SCAN_INTERVAL_MS) {
+        if (!bypassThrottle && (now - lastScanAttemptTime) < MIN_SCAN_INTERVAL_MS) {
             DiagnosticManager.log(LogLevel.WARN, "Scan request throttled (last scan was ${(now - lastScanAttemptTime)}ms ago). Please wait.")
             return
         }
         lastScanAttemptTime = now
 
         stopScan()
-        if (!isRetry) {
+        if (clearDevices) {
             DiagnosticManager.clearDevices()
         }
         DiagnosticManager.log(LogLevel.INFO, "Starting BLE scan for nearby Polar devices...")
@@ -364,7 +400,11 @@ class PolarBleClient(
                     )
 
                     val rememberedId = getLastConnectedDeviceId()
-                    if (rememberedId != null && deviceInfo.deviceId.equals(rememberedId, ignoreCase = true) && connectedDeviceId == null) {
+                    if (rememberedId != null &&
+                        deviceInfo.deviceId.equals(rememberedId, ignoreCase = true) &&
+                        connectedDeviceId == null &&
+                        !reconnectController.isConnectingInProgress()
+                    ) {
                         DiagnosticManager.log(
                             LogLevel.SUCCESS,
                             "Discovered remembered device $rememberedId! Auto-connecting..."
@@ -387,10 +427,15 @@ class PolarBleClient(
                                 LogLevel.WARN,
                                 "Android BT daemon busy. Automatically retrying scan in ${SCAN_RETRY_DELAY_MS / 1000}s. You can also connect directly by device ID or toggle Bluetooth OFF/ON in Android Settings."
                             )
-                            handler.postDelayed({
+                            val retry = Runnable {
                                 isScanRetryScheduled = false
-                                startScan(isRetry = true)
-                            }, SCAN_RETRY_DELAY_MS)
+                                scanRetryRunnable = null
+                                if (connectedDeviceId == null) {
+                                    startScan(isRetry = true, clearDevices = false, bypassThrottle = true)
+                                }
+                            }
+                            scanRetryRunnable = retry
+                            handler.postDelayed(retry, SCAN_RETRY_DELAY_MS)
                         }
                     } else {
                         DiagnosticManager.log(
@@ -404,7 +449,8 @@ class PolarBleClient(
     }
 
     fun stopScan() {
-        handler.removeCallbacks(scanTimeoutRunnable)
+        scanRetryRunnable?.let { handler.removeCallbacks(it) }
+        scanRetryRunnable = null
         isScanRetryScheduled = false
         scanDisposable?.let {
             if (!it.isDisposed) {
@@ -415,74 +461,70 @@ class PolarBleClient(
         scanDisposable = null
     }
 
-    /**
-     * Schedules periodic BLE reconnect and scan execution while the device remains disconnected.
-     * Uses adaptive backoff starting at 5s, doubling up to 60s max.
-     */
-    fun scheduleDisconnectedPeriodicScan(resetBackoff: Boolean = false) {
+    private fun executeReconnectWindow(rememberedId: String?, resetStaleGatt: Boolean) {
         if (connectedDeviceId != null) return
-        if (resetBackoff) {
-            currentReconnectIntervalMs = INITIAL_RECONNECT_INTERVAL_MS
-        }
-        handler.removeCallbacks(disconnectedScanRunnable)
-        DiagnosticManager.log(
-            LogLevel.INFO,
-            "Device disconnected. Scheduling BLE reconnection attempt in ${currentReconnectIntervalMs / 1000}s..."
-        )
-        handler.postDelayed(disconnectedScanRunnable, currentReconnectIntervalMs)
-    }
 
-    private fun startDisconnectedScan() {
-        if (connectedDeviceId != null) {
-            stopDisconnectedScan()
-            return
+        try {
+            api.foregroundEntered()
+        } catch (_: Exception) {
+            // Non-fatal
         }
-        isAutoReconnectScanning = true
 
-        // 1. If we have a remembered device, immediately try direct connect
-        val rememberedId = getLastConnectedDeviceId()
+        // 1. If we have a remembered device, directly initiate connection (resetting stale GATT first if previous attempt timed out)
         if (!rememberedId.isNullOrEmpty()) {
-            DiagnosticManager.log(
-                LogLevel.INFO,
-                "Attempting direct reconnect to remembered sensor: $rememberedId..."
-            )
-            try {
-                api.connectToDevice(rememberedId)
-            } catch (e: Exception) {
-                DiagnosticManager.log(LogLevel.WARN, "Direct connect call to $rememberedId: ${e.message}")
+            cancelPendingDirectConnect()
+            if (resetStaleGatt) {
+                DiagnosticManager.log(
+                    LogLevel.INFO,
+                    "Clearing stale GATT session for $rememberedId before reconnecting..."
+                )
+                try {
+                    api.disconnectFromDevice(rememberedId)
+                } catch (_: Exception) {
+                    // Ignore if not currently tracked by SDK
+                }
+                val connectTask = Runnable {
+                    directConnectRunnable = null
+                    if (connectedDeviceId == null) {
+                        try {
+                            api.connectToDevice(rememberedId)
+                        } catch (e: Exception) {
+                            DiagnosticManager.log(LogLevel.WARN, "Direct connect call to $rememberedId: ${e.message}")
+                        }
+                    }
+                }
+                directConnectRunnable = connectTask
+                handler.postDelayed(connectTask, GATT_RESET_SETTLE_DELAY_MS)
+            } else {
+                DiagnosticManager.log(
+                    LogLevel.INFO,
+                    "Attempting direct reconnect to remembered sensor: $rememberedId..."
+                )
+                try {
+                    api.connectToDevice(rememberedId)
+                } catch (e: Exception) {
+                    DiagnosticManager.log(LogLevel.WARN, "Direct connect call to $rememberedId: ${e.message}")
+                }
             }
         }
 
-        // 2. Concurrently run BLE scanner to detect nearby Polar sensors or newly available straps
-        startScan(isRetry = false)
-
-        // 3. Scan for DISCONNECTED_SCAN_DURATION_MS (20s). If still disconnected, back off and retry.
-        handler.removeCallbacks(scanTimeoutRunnable)
-        handler.postDelayed(scanTimeoutRunnable, DISCONNECTED_SCAN_DURATION_MS)
+        // 2. Concurrently run BLE scanner to wake the radio and detect nearby Polar sensors
+        startScan(isRetry = false, clearDevices = false, bypassThrottle = true)
     }
 
-    fun stopDisconnectedScan() {
-        handler.removeCallbacks(disconnectedScanRunnable)
-        handler.removeCallbacks(scanTimeoutRunnable)
-        isAutoReconnectScanning = false
-        currentReconnectIntervalMs = INITIAL_RECONNECT_INTERVAL_MS
-    }
-
-    fun autoConnectIfRemembered(): Boolean {
-        val rememberedId = getLastConnectedDeviceId()
-        if (!rememberedId.isNullOrEmpty() && connectedDeviceId == null) {
-            DiagnosticManager.log(
-                LogLevel.INFO,
-                "Auto-connect target identified: $rememberedId. Initiating direct connection..."
-            )
-            connect(rememberedId)
-            return true
+    private fun forceDisconnectStalledDevice(deviceId: String) {
+        cleanupDisconnectedState()
+        try {
+            api.disconnectFromDevice(deviceId)
+        } catch (e: Exception) {
+            DiagnosticManager.log(LogLevel.WARN, "Force disconnect call for stalled device $deviceId: ${e.message}")
         }
-        return false
     }
 
     fun connect(deviceId: String) {
         stopScan()
+        cancelPendingDirectConnect()
+        reconnectController.onDeviceConnecting(deviceId)
         try {
             DiagnosticManager.log(LogLevel.INFO, "Requesting connection to $deviceId...")
             api.connectToDevice(deviceId)
@@ -504,21 +546,8 @@ class PolarBleClient(
             api.disconnectFromDevice(deviceId)
             // Proactively update telemetry so UI state reflects immediate disconnection intent
             if (connectedDeviceId == deviceId) {
-                connectedDeviceId = null
-                DiagnosticManager.updateTelemetry {
-                    it.copy(
-                        connectionState = "DISCONNECTED",
-                        connectedDeviceId = null,
-                        connectedDeviceName = null,
-                        batteryLevel = null,
-                        heartRateBpm = null,
-                        isStreamingAcc = false,
-                        isStreamingHr = false,
-                        isPpgDutyCycleActive = false,
-                        isIncidentRecording = false
-                    )
-                }
-                scheduleDisconnectedPeriodicScan(resetBackoff = true)
+                cleanupDisconnectedState()
+                reconnectController.onDeviceDisconnected()
             }
         } catch (e: Exception) {
             DiagnosticManager.log(LogLevel.ERROR, "Failed to disconnect $deviceId: ${e.localizedMessage}")
@@ -618,6 +647,13 @@ class PolarBleClient(
                                     "ACC streaming error: ${error.localizedMessage ?: error.javaClass.simpleName}"
                                 )
                                 DiagnosticManager.updateTelemetry { it.copy(isStreamingAcc = false) }
+                            },
+                            {
+                                DiagnosticManager.log(
+                                    LogLevel.WARN,
+                                    "ACC stream completed unexpectedly for $deviceId."
+                                )
+                                DiagnosticManager.updateTelemetry { it.copy(isStreamingAcc = false) }
                             }
                         )
                     disposables.add(accStreamDisposable!!)
@@ -649,6 +685,7 @@ class PolarBleClient(
         val latency = if (lastPacketTimestamp > 0) now - lastPacketTimestamp else 0
         lastPacketTimestamp = now
         packetCount++
+        reconnectController.onPacketReceived()
 
         for (sample in accData.samples) {
             val gx = sample.x / 1000.0
@@ -1030,7 +1067,8 @@ class PolarBleClient(
     }
 
     fun shutDown() {
-        stopDisconnectedScan()
+        reconnectController.stopMonitoring()
+        cancelPendingDirectConnect()
         stopScan()
         stopAccStreaming()
         stopHrStreaming()

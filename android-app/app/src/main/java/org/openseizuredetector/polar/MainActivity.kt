@@ -115,6 +115,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (DiagnosticManager.telemetry.value.isServiceRunning) {
+            try {
+                val intent = Intent(this, PolarForegroundService::class.java).apply {
+                    action = PolarForegroundService.ACTION_APP_FOREGROUND
+                }
+                startService(intent)
+            } catch (_: Exception) {
+                // Non-fatal if background start restrictions apply
+            }
+        }
+    }
+
     private fun startMonitoringService() {
         try {
             val intent = Intent(this, PolarForegroundService::class.java).apply {

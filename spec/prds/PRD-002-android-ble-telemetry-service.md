@@ -41,12 +41,16 @@ Polar-Seizure targets the **Polar Loop Gen2** wristband, interacting via the **o
   * Emits battery warnings if wristband level drops below 20% and critical alert at 10%.
 
 ### 2.4 Automatic BLE Reconnection & Continuous Background Re-attachment
-* **Remembered Device Binding:**
+* **Remembered Device Binding & Polar SDK Auto-Reconnect:**
   * When a Polar wearable successfully connects, its ID is persisted to app preferences (`last_connected_device_id`).
-* **Adaptive Reconnection Backoff Engine:**
-  * If the device drops connection or an active connection is lost, the daemon initiates immediate reconnection to the remembered sensor alongside a 20-second discovery scan window.
-  * If re-attachment does not succeed on the first attempt, the system schedules sequential reconnection retries using an adaptive backoff cadence starting at 5s and doubling (5s -> 10s -> 20s -> 40s -> 60s max) to balance rapid reconnection with Android BLE radio stability.
-  * Each reconnect window directly invokes `api.connectToDevice(rememberedId)` and starts BLE scanning, stopping the scan timeout and resetting backoff immediately once a valid connection is re-established.
+  * `PolarBleApi.setAutomaticReconnection(true)` is enabled on initialization alongside `api.foregroundEntered()` wakeups.
+* **Resilient Reconnection Supervision (`BleReconnectController`):**
+  * Monitoring startup, unexpected disconnections, and Bluetooth radio power-on transitions all drive a decoupled reconnection state machine whose timeout and retry timers cannot be cancelled by `stopScan()`, manual scans, or `connect()` attempts.
+  * Each 20-second reconnection window directly invokes `api.connectToDevice(rememberedId)` alongside BLE discovery scanning. If a connection attempt hangs without reaching `deviceConnected`, the next retry resets the stale GATT session (`disconnectFromDevice` + settle delay) before reconnecting.
+  * Sequential retries use exponential backoff starting at 5s and doubling (5s -> 10s -> 20s -> 40s -> 60s max), resetting immediately once a valid connection is established.
+* **Silent / Zombie Stream Health Watchdog:**
+  * A 15-second periodic watchdog verifies both that disconnected sessions always have an active retry scheduled and that connected sessions are receiving live ACC telemetry.
+  * If no ACC packets arrive for 30s while connected, the daemon first restarts the ACC stream; if still stalled 30s later, it forces a clean GATT disconnect and full automatic reconnect.
 * **Continuous Background Capabilities & Doze Exemption:**
   * The monitoring daemon operates inside an Android Foreground Service (`foregroundServiceType="connectedDevice|dataSync"`) backed by a persistent `PARTIAL_WAKE_LOCK`.
   * The application prompts for and provides an in-app control to grant Battery Optimization Exemption (`Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), preventing Android Doze mode from restricting background BLE scanning and sensor telemetry streaming when the screen is dark.
