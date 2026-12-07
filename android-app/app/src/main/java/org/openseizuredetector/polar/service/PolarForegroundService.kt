@@ -44,6 +44,7 @@ class PolarForegroundService : Service() {
 
     private var lastSmsDispatchTimeMs: Long = 0
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var startMonitoringRunnable: Runnable? = null
 
     // 15-second abort countdown runnable
     private var pendingEmergencyType: EmergencyAlertType? = null
@@ -62,6 +63,7 @@ class PolarForegroundService : Service() {
         const val ACTION_STOP_SCAN = "ACTION_STOP_SCAN"
         const val ACTION_TEST_SMS_ALERT = "ACTION_TEST_SMS_ALERT"
         const val ACTION_PANIC_ALERT = "ACTION_PANIC_ALERT"
+        const val ACTION_APP_FOREGROUND = "ACTION_APP_FOREGROUND"
         const val EXTRA_DEVICE_ID = "EXTRA_DEVICE_ID"
         private const val SMS_COOLDOWN_MS = 60_000L // Prevent SMS storming (1 min cooldown between alarms)
         private const val ABORT_COUNTDOWN_SECONDS = 15
@@ -279,6 +281,9 @@ class PolarForegroundService : Service() {
                 cancelPendingAlert("Panic button override")
                 executeSmsDispatch(EmergencyAlertType.PANIC)
             }
+            ACTION_APP_FOREGROUND -> {
+                polarBleClient?.onAppForegrounded()
+            }
             ACTION_START -> {
                 startMonitoring()
             }
@@ -314,23 +319,22 @@ class PolarForegroundService : Service() {
                 fgsType
             )
 
-            // If we have a previously connected device remembered, auto-connect immediately.
-            Handler(Looper.getMainLooper()).postDelayed({
-                val client = polarBleClient
-                if (client != null) {
-                    val attempted = client.autoConnectIfRemembered()
-                    client.startScan()
-                    if (!attempted) {
-                        client.scheduleDisconnectedPeriodicScan()
-                    }
-                }
-            }, 1200L)
+            // Start the resilient auto-reconnect & stream health monitoring loop after a brief settle delay.
+            startMonitoringRunnable?.let { mainHandler.removeCallbacks(it) }
+            val startTask = Runnable {
+                startMonitoringRunnable = null
+                polarBleClient?.startMonitoringLoop()
+            }
+            startMonitoringRunnable = startTask
+            mainHandler.postDelayed(startTask, 1200L)
         } catch (e: Exception) {
             DiagnosticManager.log(LogLevel.ERROR, "Error starting foreground service: ${e.localizedMessage}")
         }
     }
 
     private fun stopMonitoring() {
+        startMonitoringRunnable?.let { mainHandler.removeCallbacks(it) }
+        startMonitoringRunnable = null
         DiagnosticManager.updateTelemetry {
             it.copy(
                 isServiceRunning = false,
